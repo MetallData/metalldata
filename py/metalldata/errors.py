@@ -16,6 +16,11 @@ from ._clippy.error import (
     ClippyValidationError,
 )
 
+
+class TemplateError(ValueError):
+    """An invalid PruneJuice template (see metalldata.Template)."""
+
+
 __all__ = [
     "ClippyBackendError",
     "ClippyClassInconsistencyError",
@@ -25,4 +30,5 @@ __all__ = [
     "ClippyTypeError",
     "ClippyValidationError",
     "NonZeroReturnCodeError",
+    "TemplateError",
 ]
