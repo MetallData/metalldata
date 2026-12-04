@@ -88,7 +88,7 @@ Modeled on `src/clippy/MetallGraph/connected_components.cpp`.
   ```
   Template vertices are the edge endpoints. `"nodes"` is optional and attaches predicates only to the vertices that need them; a vertex without an entry matches anything.
 - **Parsing** goes in `utils.cpp`/`utils.hpp`. A helper `parse_pattern_template(const bjsn::object&)` numbers vertices in order of first appearance and builds `where_clause(obj["rule"])` for non-null predicates. It rejects a `"nodes"` entry that appears in no edge, then calls `validate()`.
-- **Finishing:** report `lcc_stats` through the return value and finish with `clip.update_selectors(mg.get_selector_info())`.
+- **Finishing:** report `lcc_stats` through the return value and finish with `clip.update_keypaths(mg.get_keypath_info())`.
 
 ### Room for NLCC later
 Right now the `lcc_vertex` state and the round loop sit inside `local_constraint_check`. When NLCC is added, move them into a shared helper so a `prune_pattern` driver can alternate LCC and NLCC the way Alg. 1 does, without persisting ω. If ω ever needs to be inspected, it can be added as an optional output.
