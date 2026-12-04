@@ -141,7 +141,7 @@ def test_lcc_output_series(metallgraph):
     #
     # The output is a bool edge series. A bare name gets the "edge" prefix,
     # every in-scope edge gets a value (true or false), and the series shows
-    # up as a selector afterwards. A node series name is rejected.
+    # up as a keypath afterwards. A node series name is rejected.
     metallgraph.local_constraint_check("m", TRIANGLE)
     assert metallgraph.describe()["nonnull_edge_count"]["edge.m"] == 28
     assert len(surviving(metallgraph)) == 22
@@ -172,7 +172,7 @@ def test_lcc_edge_predicate(metallgraph):
     # Template:   a --[edge.color == "red"]-- b
     #
     # An edge predicate is a jsonlogic expression (written here with clippy
-    # selectors) restricting which background edges a template edge matches.
+    # keypaths) restricting which background edges a template edge matches.
     # The red edges in the graph are:
     #
     #   bowtie:        2tri-c --red-- 2tri-d --red-- 2tri-e --red-- 2tri-c
@@ -196,7 +196,7 @@ def test_lcc_vertex_predicate(metallgraph):
     # Template:   a -- b      with  a: node.gnum == 3
     #
     # A vertex predicate is a jsonlogic expression (written here with clippy
-    # selectors) restricting which background nodes a template vertex
+    # keypaths) restricting which background nodes a template vertex
     # matches. Only the path nodes have node.gnum == 3:
     #
     #   path-a -- path-b -- path-c -- path-d -- path-e -- path-f -- path-g
