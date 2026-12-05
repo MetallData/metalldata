@@ -10,7 +10,7 @@
 #include <metalldata/metall_graph.hpp>
 #include "utils.hpp"
 
-static const std::string method_name = "local_constraint_check";
+static const std::string method_name = "prunejuice";
 static const std::string state_name = "INTERNAL";
 static const std::string kp_state_name = "keypaths";
 
@@ -19,14 +19,19 @@ int main(int argc, char **argv) try {
 
   clippy::clippy clip{
     method_name,
-    "PruneJuice local constraint checking: marks edges that may participate in "
-    "a match of the template"};
+    "PruneJuice pattern matching: marks the edges and nodes that may "
+    "participate in a match of the template. Currently runs local constraint "
+    "checking (LCC)."};
   clip.add_required_state<std::string>("path", "Storage path for MetallGraph");
-  clip.add_required<std::string>("output", "Output edge series name");
+  // Required arguments are positional in the order they are added.
   clip.add_required<boost::json::object>(
     "template",
-    "Template: {\"edges\": [[u, v], [u, v, predicate], ...], \"nodes\": "
-    "{name: predicate, ...}}; \"nodes\" is optional");
+    "Template: {\"edges\": {name: [u, v] | [u, v, predicate], ...}, "
+    "\"nodes\": {u: predicate, ...}}; \"nodes\" is optional");
+  clip.add_required<std::string>(
+    "output",
+    "Output series name; creates bool series edge.<output> and "
+    "node.<output>");
   clip.add_optional<boost::json::object>("where", "where clause",
                                          boost::json::object{});
 
@@ -36,8 +41,8 @@ int main(int argc, char **argv) try {
   }
 
   auto path = clip.get_state<std::string>("path");
-  auto output = clip.get<std::string>("output");
   auto tmpl_obj = clip.get<boost::json::object>("template");
+  auto output = clip.get<std::string>("output");
   auto where = clip.get<boost::json::object>("where");
 
   metalldata::metall_graph::where_clause where_c;
@@ -46,13 +51,14 @@ int main(int argc, char **argv) try {
   }
 
   metalldata::metall_graph::series_name sname(output);
-  if (sname.prefix().empty()) {
-    sname = metalldata::metall_graph::series_name("edge", output);
-  }
-  if (!sname.is_edge_series()) {
-    comm.cerr0("Invalid edge series name: ", sname.qualified());
+  if (!sname.prefix().empty() || sname.unqualified().empty()) {
+    comm.cerr0("Invalid output name ", output,
+               ": give a bare name; prunejuice creates edge.", output,
+               " and node.", output);
     return -1;
   }
+  metalldata::metall_graph::series_name edge_name("edge", output);
+  metalldata::metall_graph::series_name node_name("node", output);
 
   auto tmpl = metalldata::parse_pattern_template(tmpl_obj);
   if (!tmpl) {
@@ -61,7 +67,7 @@ int main(int argc, char **argv) try {
   }
 
   metalldata::metall_graph mg(comm, path, false);
-  auto rc = mg.local_constraint_check(sname, tmpl.value(), where_c);
+  auto rc = mg.prunejuice(tmpl.value(), edge_name, node_name, where_c);
 
   if (!rc) {
     comm.cerr0(rc.error());
@@ -72,9 +78,10 @@ int main(int argc, char **argv) try {
     comm.cerr0(std::format("{} : {}", warn, count));
   }
 
-  std::map<std::string, size_t> stats{{"rounds", rc.value().rounds},
-                                      {"num_nodes", rc.value().num_nodes},
-                                      {"num_edges", rc.value().num_edges}};
+  boost::json::object stats{
+    {"num_nodes", rc.value().num_nodes},
+    {"num_edges", rc.value().num_edges},
+    {"lcc", boost::json::object{{"rounds", rc.value().lcc_rounds}}}};
   clip.to_return(stats);
   clip.update_keypaths(mg.get_keypath_info());
   return 0;

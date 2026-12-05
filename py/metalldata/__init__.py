@@ -20,7 +20,7 @@ from . import errors
 from ._clippy import logger
 from ._clippy.backends import fs as _fs
 from ._paths import BACKEND_DIR as _BACKEND_DIR
-from .prunejuice import BoundTemplate, Template
+from .prunejuice import Template
 
 try:
     _classes = _fs.classes(paths=[_BACKEND_DIR])
@@ -39,4 +39,4 @@ def _attach(cls: type, name: str, obj: Any) -> None:
     setattr(cls, name, obj)
 
 
-__all__ = ["BoundTemplate", "MetallGraph", "MetallUtils", "Template", "errors", "logger"]
+__all__ = ["MetallGraph", "MetallUtils", "Template", "errors", "logger"]

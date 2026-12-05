@@ -3,20 +3,25 @@
 #
 # SPDX-License-Identifier: MIT
 
-# Tests for metalldata.Template and metalldata.BoundTemplate (PruneJuice
-# pattern templates).
+# Tests for metalldata.Template (PruneJuice pattern templates).
 #
-# Template tests need no backend. BoundTemplate tests bind to the
-# `metallgraph` fixture (drawn at the top of test_mg_lcc.py), which has the
-# series edge.color, edge.graphnum and node.gnum.
+# Most tests build constraints from plain jsonlogic variables and need no
+# backend. The tests at the end run mg.prunejuice on the `metallgraph`
+# fixture (drawn at the top of test_mg_prunejuice.py) and compare a Template
+# with the equivalent template JSON.
 
 import json
 
 import jsonlogic as jl
 import pytest
-from metalldata import BoundTemplate, MetallGraph, MetallUtils, Template  # type: ignore
+from metalldata import Template  # type: ignore
 from metalldata._clippy.backends.fs.execution import encode_clippy_json  # type: ignore
 from metalldata.errors import TemplateError  # type: ignore
+
+COLOR = jl.Variable("node.color")
+WEIGHT = jl.Variable("edge.weight")
+RED = COLOR == "red"
+HEAVY = WEIGHT > 5
 
 
 def wire(t):
@@ -29,54 +34,141 @@ def rule(c):
 
 
 def triangle():
-    return Template().add_edge("a", "b").add_edge("b", "c").add_edge("c", "a")
+    return (Template()
+            .add_edge("ab", "a", "b")
+            .add_edge("bc", "b", "c")
+            .add_edge("ca", "c", "a"))
 
 
-def surviving(mg, out):
-    rows = mg.select_edges(series_names=[mg.edge.u, mg.edge.v], where=getattr(mg.edge, out), limit=100000)
-    return {frozenset((r["edge.u"], r["edge.v"])) for r in rows}
+def path(n):
+    """a0 -- a1 -- ... -- a{n}, edges e0 .. e{n-1}."""
+    t = Template()
+    for i in range(n):
+        t.add_edge(f"e{i}", f"a{i}", f"a{i + 1}")
+    return t
 
 
 #
-# Template: building
+# Building
 #
 
 def test_add_edge_creates_nodes_and_chains():
     t = triangle()
     assert t.nodes == ("a", "b", "c")
-    assert t.edges == (("a", "b"), ("b", "c"), ("c", "a"))
+    assert t.edges == {"ab": ("a", "b"), "bc": ("b", "c"), "ca": ("c", "a")}
     assert (t.num_nodes, t.num_edges) == (3, 3)
-    assert t.has_node("a") and not t.has_node("z")
-    assert t.has_edge("b", "a") and not t.has_edge("a", "z")
+    assert t.edge_constraint("ab") is None
+    assert t.node_constraint("a") is None
 
 
-def test_edges_are_undirected():
-    t = Template().add_edge("a", "b").add_edge("b", "a")  # same edge: no-op
-    assert t.edges == (("a", "b"),)
+def test_parallel_edges():
+    t = Template().add_edge("light", "a", "b", WEIGHT < 5).add_edge("heavy", "b", "a", HEAVY)
+    assert t.edges == {"light": ("a", "b"), "heavy": ("b", "a")}
+    assert t.edge_constraint("heavy") is HEAVY
 
 
-def test_remove_edge_drops_isolated_endpoints():
-    t = Template().add_edge("a", "b").add_edge("b", "c")
-    t.remove_edge("c", "b")
-    assert (t.nodes, t.edges) == (("a", "b"), (("a", "b"),))
-    t.remove_edge("a", "b")
-    assert (t.nodes, t.edges) == ((), ())
+def test_add_edge_name_must_be_new():
+    t = Template().add_edge("e", "a", "b", HEAVY)
+    for u, v in (("a", "b"), ("b", "a"), ("a", "c")):
+        with pytest.raises(TemplateError, match="edge 'e' already exists"):
+            t.add_edge("e", u, v)
+    assert t.edge_constraint("e") is HEAVY
 
 
-def test_remove_edge_keeps_connected_endpoints():
-    t = triangle().remove_edge("a", "b")
+def test_edge_constraint_replace_and_clear():
+    t = Template().add_edge("e", "a", "b", HEAVY)
+    t.set_edge_constraint("e", WEIGHT < 2)
+    assert t.edges == {"e": ("a", "b")}
+    assert t.edge_constraint("e")._prepare() == {"<": [{"var": "edge.weight"}, 2]}
+    t.set_edge_constraint("e", None)
+    assert t.edge_constraint("e") is None
+
+
+def test_node_constraint_replace_and_clear():
+    t = triangle().set_node_constraint("a", RED)
+    assert t.node_constraint("a") is RED
+    t.set_node_constraint("a", COLOR == "blue")
+    assert t.node_constraint("a")._prepare() == {"==": [{"var": "node.color"}, "blue"]}
+    t.set_node_constraint("a", None)
+    assert t.node_constraint("a") is None
+
+
+def test_combined_constraint():
+    t = Template().add_edge("e", "a", "b", HEAVY & (WEIGHT < 9))
+    assert "and" in t.edge_constraint("e")._prepare()
+
+
+def test_edges_returns_a_copy():
+    t = triangle()
+    t.edges["zz"] = ("x", "y")
+    assert "zz" not in t.edges
+
+
+#
+# Connectivity is kept while building
+#
+
+def test_new_edge_must_touch_template():
+    t = Template().add_edge("ab", "a", "b")
+    with pytest.raises(TemplateError, match="would disconnect"):
+        t.add_edge("cd", "c", "d")
+    t.add_edge("bc", "b", "c").add_edge("cd", "c", "d")
+    assert t.num_edges == 3
+
+
+def test_remove_leaf_edge_drops_endpoint():
+    t = path(2).set_node_constraint("a2", RED)
+    t.remove_edge("e1")
+    assert (t.nodes, t.edges) == (("a0", "a1"), {"e0": ("a0", "a1")})
+
+
+def test_remove_bridge_refused():
+    t = path(3)
+    with pytest.raises(TemplateError, match="would disconnect"):
+        t.remove_edge("e1")
+    assert t == path(3)
+
+
+def test_remove_cycle_or_parallel_edge_keeps_nodes():
+    t = triangle().set_node_constraint("a", RED).remove_edge("ab")
     assert t.nodes == ("a", "b", "c")
+    assert t.node_constraint("a") is RED
+    p = Template().add_edge("x", "a", "b").add_edge("y", "a", "b").remove_edge("x")
+    assert p.edges == {"y": ("a", "b")}
 
+
+def test_remove_last_edge_empties_template():
+    t = Template().add_edge("e", "a", "b").remove_edge("e")
+    assert (t.nodes, t.edges) == ((), {})
+    t.add_edge("f", "c", "d")  # empty again: any first edge is fine
+
+
+#
+# Immediate errors
+#
 
 @pytest.mark.parametrize(
     "call, msg",
     [
-        (lambda t: t.add_edge("a", "a"), "self-loop"),
-        (lambda t: t.add_edge("a", 1), "must be str"),
-        (lambda t: t.remove_edge("a", "z"), "no edge a -- z"),
+        (lambda t: t.add_edge("aa", "a", "a"), "self-loop"),
+        (lambda t: t.add_edge("e", "a", 1), "non-empty str"),
+        (lambda t: t.add_edge("", "a", "b"), "non-empty str"),
+        (lambda t: t.add_edge(3, "a", "b"), "non-empty str"),
+        (lambda t: t.add_edge("e", "a", "b", "edge.weight > 5"), "jsonlogic expression"),
+        (lambda t: t.add_edge("ab", "a", "c"), "edge 'ab' already exists"),
+        (lambda t: t.set_edge_constraint("zz", HEAVY), "no edge 'zz'"),
+        (lambda t: t.set_edge_constraint("ab", "edge.weight > 5"), "jsonlogic expression"),
+        (lambda t: t.add_edge("a", "b", "c"), "'a' is already a node name"),
+        (lambda t: t.add_edge("x", "x", "a"), "'x' is already a node name"),
+        (lambda t: t.add_edge("e", "a", "ab"), "'ab' is already an edge name"),
+        (lambda t: t.set_node_constraint("z", RED), "no node 'z'"),
+        (lambda t: t.set_node_constraint("a", True), "jsonlogic expression"),
+        (lambda t: t.node_constraint("z"), "no node 'z'"),
+        (lambda t: t.edge_constraint("zz"), "no edge 'zz'"),
+        (lambda t: t.remove_edge("zz"), "no edge 'zz'"),
     ],
 )
-def test_template_errors(call, msg):
+def test_immediate_errors(call, msg):
     t = triangle()
     with pytest.raises(TemplateError, match=msg):
         call(t)
@@ -85,11 +177,11 @@ def test_template_errors(call, msg):
 
 def test_template_error_is_value_error():
     with pytest.raises(ValueError):
-        Template().add_edge("a", "a")
+        Template().add_edge("aa", "a", "a")
 
 
 #
-# Template: validation and serialization
+# Validation and serialization
 #
 
 def test_validate_ok():
@@ -101,48 +193,53 @@ def test_validate_empty():
         Template().validate()
 
 
-def test_validate_disconnected():
-    with pytest.raises(TemplateError, match="not connected"):
-        Template().add_edge("a", "b").add_edge("c", "d").validate()
-
-
-def test_validate_after_remove_splits():
-    t = Template().add_edge("a", "b").add_edge("b", "c").add_edge("c", "d").remove_edge("b", "c")
-    with pytest.raises(TemplateError, match="not connected"):
-        t.validate()
-
-
 def test_validate_limits():
     star = Template()
     for i in range(64):
-        star.add_edge("hub", f"leaf{i}")
+        star.add_edge(f"e{i}", "hub", f"leaf{i}")
     with pytest.raises(TemplateError, match="65 nodes"):
         star.validate()
 
-    clique = Template()
-    for i in range(12):
-        for j in range(i + 1, 12):
-            clique.add_edge(f"n{i}", f"n{j}")  # 12 nodes, 66 edges
-    with pytest.raises(TemplateError, match="66 edges"):
-        clique.validate()
+    multi = Template()
+    for i in range(65):
+        multi.add_edge(f"e{i}", "a", "b")  # parallel edges count individually
+    with pytest.raises(TemplateError, match="65 edges"):
+        multi.validate()
 
 
 def test_wire_format():
-    assert wire(triangle()) == {"edges": [["a", "b"], ["b", "c"], ["c", "a"]]}
+    t = triangle().set_edge_constraint("bc", HEAVY).set_node_constraint("a", RED)
+    assert wire(t) == {
+        "edges": {"ab": ["a", "b"], "bc": ["b", "c", rule(HEAVY)], "ca": ["c", "a"]},
+        "nodes": {"a": rule(RED)},
+    }
+
+
+def test_wire_format_omits_unconstrained_nodes():
+    assert wire(triangle()) == {"edges": {"ab": ["a", "b"], "bc": ["b", "c"], "ca": ["c", "a"]}}
 
 
 def test_serialization_validates():
-    with pytest.raises(TemplateError, match="not connected"):
-        wire(Template().add_edge("a", "b").add_edge("c", "d"))
+    with pytest.raises(TemplateError, match="no edges"):
+        wire(Template())
 
 
 #
-# Template: Python protocol
+# Python protocol
 #
 
-def test_template_equality_ignores_order_and_orientation():
-    assert triangle() == Template().add_edge("a", "c").add_edge("c", "b").add_edge("b", "a")
-    assert triangle() != triangle().remove_edge("a", "b")
+def test_equality():
+    t1 = triangle().set_node_constraint("a", RED)
+    t2 = (Template()
+          .add_edge("ca", "a", "c")
+          .add_edge("bc", "c", "b")
+          .add_edge("ab", "b", "a")
+          .set_node_constraint("a", COLOR == "red"))
+    assert t1 == t2  # order and orientation don't matter
+    assert t1 != triangle()
+    assert triangle() != triangle().set_edge_constraint("ab", HEAVY)
+    renamed = Template().add_edge("AB", "a", "b").add_edge("bc", "b", "c").add_edge("ca", "c", "a")
+    assert triangle() != renamed  # edge names count
 
 
 def test_not_hashable():
@@ -150,29 +247,74 @@ def test_not_hashable():
         hash(Template())
 
 
-def test_template_repr_str():
+def test_repr():
     assert repr(triangle()) == "<Template: 3 nodes, 3 edges>"
-    assert str(triangle()) == "Template: 3 nodes, 3 edges\n  a -- b\n  b -- c\n  c -- a"
+
+
+def test_str():
+    t = triangle().set_edge_constraint("bc", HEAVY).set_node_constraint("a", RED)
+    assert str(t) == (
+        "Template: 3 nodes, 3 edges\n"
+        "  ab: a -- b\n"
+        '  bc: b -- c  {">": [{"var": "edge.weight"}, 5]}\n'
+        "  ca: c -- a\n"
+        '  a           {"==": [{"var": "node.color"}, "red"]}'
+    )
 
 
 #
-# Template: from_networkx
+# from_networkx
 #
 
-def test_from_networkx():
+def test_from_networkx_graph():
     nx = pytest.importorskip("networkx")
-    t = Template.from_networkx(nx.Graph([(1, 2), (2, 3), (3, 1)]))
-    assert t.nodes == ("1", "2", "3")
-    assert t.edges == (("1", "2"), ("1", "3"), ("2", "3"))  # networkx edge order
+    g = nx.Graph()
+    g.add_edge(1, 2, constraint=HEAVY)
+    g.add_edge(2, 3, name="two-three")
+    g.add_edge(3, 1)
+    g.nodes[1]["constraint"] = RED
+    t = Template.from_networkx(g)
+    assert t.edges == {"1--2": ("1", "2"), "1--3": ("1", "3"), "two-three": ("2", "3")}
+    assert t.edge_constraint("1--2") is HEAVY
+    assert t.node_constraint("1") is RED
+    assert t.node_constraint("2") is None
+
+
+def test_from_networkx_multigraph():
+    nx = pytest.importorskip("networkx")
+    g = nx.MultiGraph()
+    g.add_edge("a", "b", constraint=HEAVY)
+    g.add_edge("a", "b", name="light", constraint=WEIGHT < 5)
+    t = Template.from_networkx(g)
+    assert t.edges == {"a--b--0": ("a", "b"), "light": ("a", "b")}
+
+
+def test_from_networkx_builds_in_connected_order():
+    nx = pytest.importorskip("networkx")
+    # Edge order a-b, c-d, b-c: c-d can only be added after b-c.
+    g = nx.Graph()
+    g.add_nodes_from(["a", "b", "c", "d"])
+    g.add_edge("a", "b")
+    g.add_edge("c", "d")
+    g.add_edge("b", "c")
+    assert Template.from_networkx(g).num_edges == 3
+
+
+def test_from_networkx_custom_attrs():
+    nx = pytest.importorskip("networkx")
+    g = nx.Graph()
+    g.add_edge("a", "b", pred=HEAVY, constraint=WEIGHT < 0, label="e")
+    t = Template.from_networkx(g, edge_attr="pred", name_attr="label")
+    assert t.edge_constraint("e") is HEAVY
 
 
 @pytest.mark.parametrize(
     "build, msg",
     [
         (lambda nx: nx.DiGraph([("a", "b")]), "directed"),
-        (lambda nx: nx.MultiGraph([("a", "b")]), "multigraph"),
         (lambda nx: nx.Graph([(1, "1")]), "both have the name '1'"),
         (lambda nx: (g := nx.Graph([("a", "b")]), g.add_node("c"))[0], "'c' has no edges"),
+        (lambda nx: nx.Graph([("a", "b"), ("c", "d")]), "not connected"),
     ],
 )
 def test_from_networkx_errors(build, msg):
@@ -182,177 +324,52 @@ def test_from_networkx_errors(build, msg):
 
 
 #
-# BoundTemplate: building
+# Running with mg.prunejuice
 #
 
-def test_bind_copies_the_shape(metallgraph):
-    tri = triangle()
-    bt = tri.bind(metallgraph)
-    assert isinstance(bt, BoundTemplate)
-    assert bt.graph is metallgraph
-    tri.remove_edge("a", "b")  # later edits to the shape don't reach the bound template
-    assert bt.edges == (("a", "b"), ("b", "c"), ("c", "a"))
+def surviving(mg, out):
+    rows = mg.select_edges(series_names=[mg.edge.u, mg.edge.v], where=getattr(mg.edge, out), limit=100000)
+    return {frozenset((r["edge.u"], r["edge.v"])) for r in rows}
 
 
-def test_template_property(metallgraph):
-    mg = metallgraph
-    bt = triangle().bind(mg).add_edge_constraint("a", "b", mg.edge.color == "red").add_node_constraint("a", mg.node.gnum == 3)
-    t = bt.template
-    assert type(t) is Template
-    assert t == triangle()
-    assert wire(t) == {"edges": [["a", "b"], ["b", "c"], ["c", "a"]]}  # no constraints
-    t.remove_edge("a", "b")  # a new object: editing it doesn't touch the bound template
-    assert bt.edges == (("a", "b"), ("b", "c"), ("c", "a"))
-    assert bt.template is not bt.template
-
-
-def test_bind_rejects_non_graph():
-    with pytest.raises(TemplateError, match="only bind to a MetallGraph"):
-        triangle().bind(object())
-
-
-def test_constraints_set_replace_and_clear(metallgraph):
+def test_prunejuice_template_matches_json(metallgraph):
     mg = metallgraph
     red = mg.edge.color == "red"
-    bt = triangle().bind(mg).add_edge_constraint("b", "a", red).add_node_constraint("a", mg.node.gnum == 3)
-    assert bt.edge_constraint("a", "b") is red
-    assert bt.edge_constraint("b", "c") is None
-    assert bt.node_constraint("a")._prepare() == {"==": [{"var": "node.gnum"}, 3]}
-    bt.add_edge_constraint("a", "b", mg.edge.color == "blue")
-    assert bt.edge_constraint("a", "b")._prepare() == {"==": [{"var": "edge.color"}, "blue"]}
-    bt.add_edge_constraint("a", "b", None).add_node_constraint("a", None)
-    assert bt.edge_constraint("a", "b") is None
-    assert bt.node_constraint("a") is None
+    gnum3 = mg.node.gnum == 3
+    cases = [
+        (triangle(), {"edges": {"ab": ["a", "b"], "bc": ["b", "c"], "ca": ["c", "a"]}}),
+        (Template().add_edge("e", "a", "b", red), {"edges": {"e": ["a", "b", red]}}),
+        (
+            Template().add_edge("e", "a", "b").set_node_constraint("a", gnum3),
+            {"edges": {"e": ["a", "b"]}, "nodes": {"a": gnum3}},
+        ),
+    ]
+    for i, (t, d) in enumerate(cases):
+        st = mg.prunejuice(t, f"t{i}")
+        sd = mg.prunejuice(d, f"d{i}")
+        assert st == sd
+        assert surviving(mg, f"t{i}") == surviving(mg, f"d{i}")
+        assert surviving(mg, f"t{i}")  # each case matches something
 
 
-def test_combined_constraint(metallgraph):
+def test_prunejuice_keyword_arguments(metallgraph):
     mg = metallgraph
-    bt = triangle().bind(mg).add_edge_constraint("a", "b", (mg.edge.color == "red") & ~(mg.edge.graphnum == 3))
-    assert "and" in bt.edge_constraint("a", "b")._prepare()
+    mg.prunejuice(template=triangle(), output="m", where=mg.edge.graphnum == 1)
+    assert len(surviving(mg, "m")) == 6  # the four-clique's edges
 
 
-def test_stale_keypath_is_accepted(metallgraph):
-    # Clippy rebuilds a graph's keypath objects whenever its series change;
-    # an expression built before that still belongs to the graph.
-    mg = metallgraph
-    red = mg.edge.color == "red"
-    mg.assign("node.extra", 1)
-    triangle().bind(mg).add_edge_constraint("a", "b", red).validate()
+def test_template_reused_across_graphs(metallgraph, reference_graph_path, tmp_path):
+    # Constraints name series, not a particular graph's keypaths.
+    from metalldata import MetallGraph, MetallUtils  # type: ignore
 
-
-@pytest.mark.parametrize(
-    "call, msg",
-    [
-        (lambda bt, mg: bt.add_edge_constraint("a", "z", None), "no edge a -- z"),
-        (lambda bt, mg: bt.add_node_constraint("z", None), "no node 'z'"),
-        (lambda bt, mg: bt.edge_constraint("a", "z"), "no edge a -- z"),
-        (lambda bt, mg: bt.node_constraint("z"), "no node 'z'"),
-        (lambda bt, mg: bt.add_node_constraint("a", True), "jsonlogic expression"),
-        (lambda bt, mg: bt.add_edge_constraint("a", "b", "edge.color"), "jsonlogic expression"),
-        (lambda bt, mg: bt.add_edge_constraint("a", "b", jl.Variable("edge.color") == "red"), "not a keypath of the bound graph"),
-    ],
-)
-def test_bound_errors(metallgraph, call, msg):
-    bt = triangle().bind(metallgraph)
-    with pytest.raises(TemplateError, match=msg):
-        call(bt, metallgraph)
-
-
-def test_other_graphs_keypath_rejected(metallgraph, reference_graph_path, tmp_path):
     other = str(tmp_path / "other.db")
     MetallUtils().copy(reference_graph_path, other)
     mg2 = MetallGraph(other)
-    bt = triangle().bind(metallgraph)
-    with pytest.raises(TemplateError, match="not a keypath of the bound graph"):
-        bt.add_edge_constraint("a", "b", mg2.edge.color == "red")
-
-
-def test_dropped_series_caught_at_validate(metallgraph):
-    mg = metallgraph
-    mg.assign("edge.tmp", 1)
-    bt = triangle().bind(mg).add_edge_constraint("a", "b", mg.edge.tmp == 1)
-    mg.drop_series(mg.edge.tmp)
-    with pytest.raises(TemplateError, match="'edge.tmp' does not exist"):
-        bt.validate()
-    with pytest.raises(TemplateError, match="'edge.tmp' does not exist"):
-        bt.local_constraint_check("m")
-
-
-#
-# BoundTemplate: running
-#
-
-def test_bound_template_cannot_be_passed_to_graph_methods(metallgraph):
-    bt = triangle().bind(metallgraph)
-    with pytest.raises(TemplateError, match="runs only on its own graph"):
-        metallgraph.local_constraint_check("m", bt)
-    assert "edge.m" not in metallgraph.describe()["nonnull_edge_count"]
-
-
-def test_bound_template_matches_dict(metallgraph):
-    mg = metallgraph
-    tri = triangle()
-    cases = [
-        (tri.bind(mg), {"edges": [["a", "b"], ["b", "c"], ["c", "a"]]}),
-        (
-            Template().add_edge("a", "b").bind(mg).add_edge_constraint("a", "b", mg.edge.color == "red"),
-            {"edges": [["a", "b", mg.edge.color == "red"]]},
-        ),
-        (
-            Template().add_edge("a", "b").bind(mg).add_node_constraint("a", mg.node.gnum == 3),
-            {"edges": [["a", "b"]], "nodes": {"a": mg.node.gnum == 3}},
-        ),
-    ]
-    for i, (bt, d) in enumerate(cases):
-        sb = bt.local_constraint_check(f"b{i}")
-        sd = mg.local_constraint_check(f"d{i}", d)
-        assert sb == sd
-        assert surviving(mg, f"b{i}") == surviving(mg, f"d{i}")
-        assert surviving(mg, f"b{i}")  # each case matches something
-
-
-def test_bound_template_where(metallgraph):
-    mg = metallgraph
-    bt = triangle().bind(mg)
-    bt.local_constraint_check("m", where=mg.edge.graphnum == 1)
-    mg.local_constraint_check("d", {"edges": [["a", "b"], ["b", "c"], ["c", "a"]]}, where=mg.edge.graphnum == 1)
-    assert surviving(mg, "m") == surviving(mg, "d")
-
-
-def test_unbound_template_runs_on_any_graph(metallgraph):
-    mg = metallgraph
-    mg.local_constraint_check("m", triangle())
-    mg.local_constraint_check("d", {"edges": [["a", "b"], ["b", "c"], ["c", "a"]]})
-    assert surviving(mg, "m") == surviving(mg, "d")
+    t = Template().add_edge("e", "a", "b", metallgraph.edge.color == "red")
+    assert metallgraph.prunejuice(t, "m") == mg2.prunejuice(t, "m")
 
 
 def test_invalid_template_fails_before_backend(metallgraph):
-    with pytest.raises(TemplateError, match="not connected"):
-        metallgraph.local_constraint_check("m", Template().add_edge("a", "b").add_edge("c", "d"))
+    with pytest.raises(TemplateError, match="no edges"):
+        metallgraph.prunejuice(Template(), "m")
     assert "edge.m" not in metallgraph.describe()["nonnull_edge_count"]
-
-
-#
-# BoundTemplate: Python protocol
-#
-
-def test_bound_equality(metallgraph):
-    mg = metallgraph
-    b1 = triangle().bind(mg).add_node_constraint("a", mg.node.gnum == 3)
-    b2 = Template().add_edge("c", "a").add_edge("b", "c").add_edge("a", "b").bind(mg).add_node_constraint("a", mg.node.gnum == 3)
-    assert b1 == b2
-    assert b1 != triangle().bind(mg)
-    assert b1 != triangle().bind(mg).add_node_constraint("a", mg.node.gnum == 2)
-
-
-def test_bound_repr_str(metallgraph):
-    mg = metallgraph
-    bt = triangle().bind(mg).add_edge_constraint("b", "c", mg.edge.color == "red").add_node_constraint("a", mg.node.gnum == 3)
-    assert repr(bt) == "<BoundTemplate: 3 nodes, 3 edges>"
-    assert str(bt) == (
-        "BoundTemplate: 3 nodes, 3 edges\n"
-        "  a -- b\n"
-        '  b -- c  {"==": [{"var": "edge.color"}, "red"]}\n'
-        "  c -- a\n"
-        '  a       {"==": [{"var": "node.gnum"}, 3]}'
-    )

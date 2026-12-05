@@ -111,15 +111,16 @@ static result<metall_graph::where_clause> json2pred(const bjsn::value &v) {
 result<metall_graph::pattern_template> parse_pattern_template(
   const boost::json::object &obj) {
   metall_graph::pattern_template tmpl;
-  if (!obj.contains("edges") || !obj.at("edges").is_array()) {
-    return std::unexpected("template requires an \"edges\" array");
+  if (!obj.contains("edges") || !obj.at("edges").is_object()) {
+    return std::unexpected(
+      "template requires an \"edges\" object mapping edge names to "
+      "[u, v] or [u, v, predicate]");
   }
   if (obj.contains("nodes") && !obj.at("nodes").is_object()) {
     return std::unexpected("template \"nodes\" must be an object");
   }
 
-  // Vertices are numbered in order of first appearance: "nodes" keys, then
-  // edge endpoints. Vertices without a "nodes" entry are wildcards.
+  // Vertices are numbered in order of first appearance as edge endpoints.
   std::map<std::string, size_t, std::less<>> name_to_idx;
   auto vertex_idx = [&](std::string_view name) {
     auto [it, inserted] =
@@ -131,50 +132,45 @@ result<metall_graph::pattern_template> parse_pattern_template(
     return it->second;
   };
 
+  for (const auto &[ename, ev] : obj.at("edges").get_object()) {
+    if (!ev.is_array() || ev.get_array().size() < 2 ||
+        ev.get_array().size() > 3) {
+      return std::unexpected(std::format(
+        "template edge {}: must be [u, v] or [u, v, predicate]",
+        std::string_view(ename)));
+    }
+    const auto &ea = ev.get_array();
+    if (!ea[0].is_string() || !ea[1].is_string()) {
+      return std::unexpected(
+        std::format("template edge {}: endpoints must be vertex names",
+                    std::string_view(ename)));
+    }
+    auto pred = ea.size() == 3 ? json2pred(ea[2])
+                               : result<metall_graph::where_clause>{
+                                   metall_graph::where_clause{}};
+    if (!pred) {
+      return std::unexpected(std::format(
+        "template edge {}: {}", std::string_view(ename), pred.error()));
+    }
+    size_t u = vertex_idx(ea[0].get_string());
+    size_t v = vertex_idx(ea[1].get_string());
+    tmpl.edges.push_back(
+      {std::string(ename), u, v, std::move(pred.value())});
+  }
+
   if (obj.contains("nodes")) {
     for (const auto &[name, pred_v] : obj.at("nodes").get_object()) {
+      auto it = name_to_idx.find(std::string_view(name));
+      if (it == name_to_idx.end()) {
+        return std::unexpected(std::format(
+          "template vertex {} is not in any edge", std::string_view(name)));
+      }
       auto pred = json2pred(pred_v);
       if (!pred) {
         return std::unexpected(std::format(
           "template vertex {}: {}", std::string_view(name), pred.error()));
       }
-      tmpl.vertex_preds[vertex_idx(name)] = std::move(pred.value());
-    }
-  }
-  const size_t num_named = tmpl.vertex_names.size();
-  std::vector<char> in_edge(num_named, 0);
-
-  for (const auto &ev : obj.at("edges").get_array()) {
-    if (!ev.is_array() || ev.get_array().size() < 2 ||
-        ev.get_array().size() > 3) {
-      return std::unexpected(
-        "template edges must be [u, v] or [u, v, predicate]");
-    }
-    const auto &ea = ev.get_array();
-    if (!ea[0].is_string() || !ea[1].is_string()) {
-      return std::unexpected("template edge endpoints must be vertex names");
-    }
-    std::string_view u = ea[0].get_string();
-    std::string_view v = ea[1].get_string();
-    auto pred = ea.size() == 3 ? json2pred(ea[2])
-                               : result<metall_graph::where_clause>{
-                                   metall_graph::where_clause{}};
-    if (!pred) {
-      return std::unexpected(
-        std::format("template edge {} - {}: {}", u, v, pred.error()));
-    }
-    for (auto idx : {vertex_idx(u), vertex_idx(v)}) {
-      if (idx < num_named) {
-        in_edge[idx] = 1;
-      }
-    }
-    tmpl.edges.push_back({vertex_idx(u), vertex_idx(v), std::move(pred.value())});
-  }
-
-  for (size_t q = 0; q < num_named; ++q) {
-    if (!in_edge[q]) {
-      return std::unexpected(std::format("template vertex {} is not in any edge",
-                                         tmpl.vertex_names[q]));
+      tmpl.vertex_preds[it->second] = std::move(pred.value());
     }
   }
 

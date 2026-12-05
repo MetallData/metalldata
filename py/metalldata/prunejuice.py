@@ -5,36 +5,37 @@
 
 """PruneJuice pattern templates.
 
-A Template is the shape of a pattern: a small undirected graph with no
-constraints, usable with any MetallGraph. Binding it to a graph gives a
-BoundTemplate, whose nodes and edges may each carry a constraint built from
-that graph's keypaths (combine conditions with `&`, `|` and `~`):
+A Template is a small, connected, undirected multigraph. Every edge has a
+name, and all names are unique: no two edges, and no edge and node, share
+one. Nodes and edges may each carry a constraint: a jsonlogic
+expression over node or edge series, such as `mg.node.color == "red"`.
+Combine conditions with `&`, `|` and `~`; no constraint matches anything.
 
-    tri = Template().add_edge("a", "b").add_edge("b", "c").add_edge("c", "a")
-    mg.local_constraint_check("m", tri)          # unconstrained: any triangle
+    t = (Template()
+         .add_edge("ab", "a", "b")
+         .add_edge("light", "b", "c", mg.edge.weight < 5)
+         .add_edge("red", "b", "c", mg.edge.color == "red")
+         .set_node_constraint("a", mg.node.kind == "person"))
+    t.set_edge_constraint("light", mg.edge.weight < 3)  # replace a constraint
+    mg.prunejuice(t, "m")
 
-    bt = (tri.bind(mg)
-          .add_edge_constraint("b", "c", mg.edge.weight > 5)
-          .add_node_constraint("a", mg.node.color == "red"))
-    bt.local_constraint_check("m2")              # runs on mg
+Parallel edges ("light" and "red" above) must match distinct background
+edges. Constraints refer to series by name only, so a template can be used
+with any graph that has the series it mentions.
 
-A BoundTemplate runs only on its own graph, through its own methods; passing
-one to a MetallGraph method raises TemplateError.
-
-Nodes exist only as edge endpoints: add_edge creates them, and remove_edge
-drops any endpoint left without edges.
+Nodes exist only as edge endpoints, and the template is kept connected while
+it is built: each new edge must touch an existing node (except the first),
+and an edge can't be removed if that would split the template.
 """
 
 from __future__ import annotations
 
-import copy
 import json
-from collections.abc import Iterator
+from collections.abc import Iterable
 from typing import Any
 
 import jsonlogic as jl
 
-from ._clippy.keypaths import Keypath
 from .errors import TemplateError
 
 MAX_NODES = 64
@@ -43,74 +44,129 @@ MAX_EDGES = 64
 Constraint = jl.Operand | None
 
 
-def _check_name(name: Any) -> None:
-    if not isinstance(name, str):
-        raise TemplateError(f"node names must be str, got {type(name).__name__}: {name!r}")
+def _check_str(kind: str, name: Any) -> None:
+    if not isinstance(name, str) or not name:
+        raise TemplateError(f"{kind} names must be non-empty str, got {name!r}")
+
+
+def _check_constraint(c: Any) -> None:
+    if c is not None and not isinstance(c, jl.Operand):
+        raise TemplateError(f"a constraint must be a jsonlogic expression or None, got {type(c).__name__}")
 
 
 def _rule(c: Constraint) -> Any:
     return None if c is None else c._prepare()
 
 
-def _variables(c: jl.Operand) -> Iterator[jl.Variable]:
-    """Every variable (keypath) in expression `c`."""
-    if isinstance(c, jl.Variable):
-        yield c
-    elif isinstance(c, jl.Expression):
-        for o in (c.o1, *c.on):
-            yield from _variables(o)
-
-
-def _root(kp: Keypath) -> Keypath:
-    while kp._parent is not None:
-        kp = kp._parent
-    return kp
+def _connected(edges: Iterable[tuple[str, str]]) -> bool:
+    adj: dict[str, set[str]] = {}
+    for u, v in edges:
+        adj.setdefault(u, set()).add(v)
+        adj.setdefault(v, set()).add(u)
+    if not adj:
+        return True
+    start = next(iter(adj))
+    seen = {start}
+    stack = [start]
+    while stack:
+        for nbr in adj[stack.pop()] - seen:
+            seen.add(nbr)
+            stack.append(nbr)
+    return len(seen) == len(adj)
 
 
 class Template:
-    """The shape of an undirected PruneJuice template, without constraints."""
+    """A connected, undirected PruneJuice template with named edges and optional constraints."""
 
     def __init__(self) -> None:
-        # Both dicts keep insertion order. Edges are keyed by their unordered
-        # endpoint pair and remember the orientation they were added with.
-        self._nodes: dict[str, None] = {}
-        self._edges: dict[frozenset[str], tuple[str, str]] = {}
+        # Insertion-ordered. _edges maps edge name -> (u, v, constraint);
+        # _nodes maps node name -> constraint.
+        self._nodes: dict[str, Constraint] = {}
+        self._edges: dict[str, tuple[str, str, Constraint]] = {}
 
-    def add_edge(self, u: str, v: str) -> Template:
-        """Add edge u -- v, creating missing endpoints. Adding an existing edge does nothing."""
-        _check_name(u)
-        _check_name(v)
+    #
+    # Building
+    #
+
+    def add_edge(self, name: str, u: str, v: str, constraint: Constraint = None) -> Template:
+        """Add a new edge `name` between u and v, creating missing endpoints.
+
+        `name` must not already be used by an edge or a node: edge and node
+        names share one namespace. The edge must touch a node already in the
+        template unless it is the first edge. Several names on the same
+        endpoints are parallel edges. Use set_edge_constraint to change an
+        existing edge's constraint.
+        """
+        _check_str("edge", name)
+        _check_str("node", u)
+        _check_str("node", v)
         if u == v:
-            raise TemplateError(f"self-loop {u} -- {v} is not allowed")
-        key = frozenset((u, v))
-        if key not in self._edges:
-            self._nodes.setdefault(u, None)
-            self._nodes.setdefault(v, None)
-            self._edges[key] = (u, v)
+            raise TemplateError(f"edge {name!r}: self-loop on {u!r} is not allowed")
+        _check_constraint(constraint)
+        if name in self._edges:
+            eu, ev, _ = self._edges[name]
+            raise TemplateError(f"edge {name!r} already exists ({eu} -- {ev}); use set_edge_constraint to change it")
+        # Edge and node names share one namespace.
+        if name in self._nodes or name in (u, v):
+            raise TemplateError(f"{name!r} is already a node name; edge and node names must all differ")
+        for node in (u, v):
+            if node in self._edges:
+                raise TemplateError(f"{node!r} is already an edge name; edge and node names must all differ")
+        if self._edges and u not in self._nodes and v not in self._nodes:
+            raise TemplateError(
+                f"edge {name!r} ({u} -- {v}) would disconnect the template; "
+                f"add it after an edge that touches {u!r} or {v!r}"
+            )
+        self._nodes.setdefault(u, None)
+        self._nodes.setdefault(v, None)
+        self._edges[name] = (u, v, constraint)
         return self
 
-    def remove_edge(self, u: str, v: str) -> Template:
-        """Remove edge u -- v, and any endpoint left without edges."""
-        del self._edges[self._edge_key(u, v)]
-        for name in (u, v):
-            if not any(name in key for key in self._edges):
-                del self._nodes[name]
+    def set_edge_constraint(self, name: str, constraint: Constraint) -> Template:
+        """Set the constraint on existing edge `name`, replacing any previous one; None clears it."""
+        self._check_edge(name)
+        _check_constraint(constraint)
+        u, v, _ = self._edges[name]
+        self._edges[name] = (u, v, constraint)
         return self
 
-    def bind(self, mg: Any) -> BoundTemplate:
-        """Return a BoundTemplate for graph `mg`, with a copy of this shape and no constraints yet."""
-        return BoundTemplate(self, mg)
+    def set_node_constraint(self, node: str, constraint: Constraint) -> Template:
+        """Set the constraint on existing node `node`, replacing any previous one; None clears it."""
+        self._check_node(node)
+        _check_constraint(constraint)
+        self._nodes[node] = constraint
+        return self
+
+    def remove_edge(self, name: str) -> Template:
+        """Remove edge `name`, and any endpoint left without edges.
+
+        Raises TemplateError if the removal would split the template.
+        """
+        self._check_edge(name)
+        rest = [(u, v) for n, (u, v, _) in self._edges.items() if n != name]
+        if not _connected(rest):
+            u, v, _ = self._edges[name]
+            raise TemplateError(f"removing edge {name!r} ({u} -- {v}) would disconnect the template")
+        u, v, _ = self._edges.pop(name)
+        for node in (u, v):
+            if not any(node in (a, b) for a, b, _ in self._edges.values()):
+                del self._nodes[node]
+        return self
 
     @classmethod
-    def from_networkx(cls, g: Any) -> Template:
-        """Build a template from the shape of an undirected networkx Graph.
+    def from_networkx(
+        cls, g: Any, node_attr: str = "constraint", edge_attr: str = "constraint", name_attr: str = "name"
+    ) -> Template:
+        """Build a template from an undirected networkx Graph or MultiGraph.
 
-        Node names are converted with str(). networkx itself is not imported.
+        Constraints are read from `node_attr` and `edge_attr`; edge names
+        from `name_attr`, defaulting to "u--v" (Graph) or "u--v--key"
+        (MultiGraph). Node names are converted with str(). networkx itself
+        is not imported.
         """
         if g.is_directed():
             raise TemplateError("directed graphs are not supported; templates are undirected")
-        if g.is_multigraph():
-            raise TemplateError("multigraphs are not supported")
+        multi = g.is_multigraph()
         names: dict[str, Any] = {}
         for n in g.nodes:
             s = str(n)
@@ -119,18 +175,49 @@ class Template:
             names[s] = n
             if g.degree(n) == 0:
                 raise TemplateError(f"node {n!r} has no edges")
+        edges = list(g.edges(keys=True, data=True) if multi else g.edges(data=True))
+        if not _connected((str(e[0]), str(e[1])) for e in edges):
+            raise TemplateError("graph is not connected")
+
+        # Add edges in breadth-first order, so each one touches the part
+        # already built.
         t = cls()
-        for u, v in g.edges:
-            t.add_edge(str(u), str(v))
+        pending = edges
+        while pending:
+            later = []
+            for e in pending:
+                u, v, data = str(e[0]), str(e[1]), e[-1]
+                if t._edges and u not in t._nodes and v not in t._nodes:
+                    later.append(e)
+                    continue
+                default = f"{u}--{v}--{e[2]}" if multi else f"{u}--{v}"
+                t.add_edge(data.get(name_attr, default), u, v, data.get(edge_attr))
+            pending = later
+        for n, c in g.nodes(data=node_attr):
+            if c is not None:
+                t.set_node_constraint(str(n), c)
         return t
+
+    #
+    # Inspection
+    #
+
+    def edge_constraint(self, name: str) -> Constraint:
+        self._check_edge(name)
+        return self._edges[name][2]
+
+    def node_constraint(self, node: str) -> Constraint:
+        self._check_node(node)
+        return self._nodes[node]
 
     @property
     def nodes(self) -> tuple[str, ...]:
         return tuple(self._nodes)
 
     @property
-    def edges(self) -> tuple[tuple[str, str], ...]:
-        return tuple(self._edges.values())
+    def edges(self) -> dict[str, tuple[str, str]]:
+        """Edge name -> (u, v), in insertion order. A new dict on each access."""
+        return {name: (u, v) for name, (u, v, _) in self._edges.items()}
 
     @property
     def num_nodes(self) -> int:
@@ -140,45 +227,48 @@ class Template:
     def num_edges(self) -> int:
         return len(self._edges)
 
-    def has_node(self, name: str) -> bool:
-        return name in self._nodes
-
-    def has_edge(self, u: str, v: str) -> bool:
-        return frozenset((u, v)) in self._edges
+    #
+    # Validation and serialization
+    #
 
     def validate(self) -> None:
-        """Check the properties local_constraint_check requires of a whole template."""
+        """Check the size limits prunejuice requires. Connectivity holds by construction."""
         if not self._edges:
             raise TemplateError("template has no edges")
         if len(self._nodes) > MAX_NODES:
             raise TemplateError(f"template has {len(self._nodes)} nodes; at most {MAX_NODES} are allowed")
         if len(self._edges) > MAX_EDGES:
             raise TemplateError(f"template has {len(self._edges)} edges; at most {MAX_EDGES} are allowed")
-        adj: dict[str, set[str]] = {name: set() for name in self._nodes}
-        for u, v in self._edges.values():
-            adj[u].add(v)
-            adj[v].add(u)
-        start = next(iter(self._nodes))
-        seen = {start}
-        stack = [start]
-        while stack:
-            for nbr in adj[stack.pop()] - seen:
-                seen.add(nbr)
-                stack.append(nbr)
-        if len(seen) != len(self._nodes):
-            unreached = sorted(set(self._nodes) - seen)
-            raise TemplateError(f"template is not connected; unreachable from {start!r}: {unreached}")
 
     def _clippy_json(self) -> dict[str, Any]:
         """Serialization hook for clippy: lets a Template be passed to MetallGraph methods."""
         self.validate()
-        return {"edges": [[u, v] for u, v in self._edges.values()]}
+        out: dict[str, Any] = {
+            "edges": {name: [u, v] if c is None else [u, v, c] for name, (u, v, c) in self._edges.items()}
+        }
+        nodes = {n: c for n, c in self._nodes.items() if c is not None}
+        if nodes:
+            out["nodes"] = nodes
+        return out
+
+    #
+    # Python protocol
+    #
 
     def __eq__(self, other: object) -> bool:
-        # Insertion order and edge orientation are ignored.
-        if type(other) is not Template:
+        # Constraints are compared by their rules: jsonlogic overloads == to
+        # build an expression. Insertion order and edge orientation are
+        # ignored; edge names count.
+        if not isinstance(other, Template):
             return NotImplemented
-        return self._edges.keys() == other._edges.keys()
+
+        def key(t: Template) -> tuple[dict[str, Any], dict[str, Any]]:
+            return (
+                {n: _rule(c) for n, c in t._nodes.items()},
+                {name: (frozenset((u, v)), _rule(c)) for name, (u, v, c) in t._edges.items()},
+            )
+
+        return key(self) == key(other)
 
     __hash__ = None  # type: ignore[assignment]  # mutable
 
@@ -186,165 +276,27 @@ class Template:
         return f"<Template: {self.num_nodes} nodes, {self.num_edges} edges>"
 
     def __str__(self) -> str:
-        lines = [f"Template: {self.num_nodes} nodes, {self.num_edges} edges"]
-        lines += [f"  {u} -- {v}" for u, v in self._edges.values()]
-        return "\n".join(lines)
-
-    def _check_node(self, name: str) -> None:
-        _check_name(name)
-        if name not in self._nodes:
-            raise TemplateError(f"no node {name!r}")
-
-    def _edge_key(self, u: str, v: str) -> frozenset[str]:
-        _check_name(u)
-        _check_name(v)
-        key = frozenset((u, v))
-        if key not in self._edges:
-            raise TemplateError(f"no edge {u} -- {v}")
-        return key
-
-
-class BoundTemplate:
-    """A template bound to one MetallGraph, with optional node and edge constraints.
-
-    Create one with Template.bind(mg). Its shape is fixed; constraints must be
-    built from that graph's keypaths, and it runs only on that graph.
-    """
-
-    def __init__(self, template: Template, mg: Any) -> None:
-        if not (isinstance(getattr(mg, "node", None), Keypath) and isinstance(getattr(mg, "edge", None), Keypath)):
-            raise TemplateError(f"can only bind to a MetallGraph, got {type(mg).__name__}")
-        self._shape = copy.deepcopy(template)
-        self._mg = mg
-        self._node_c: dict[str, jl.Operand] = {}
-        self._edge_c: dict[frozenset[str], jl.Operand] = {}
-
-    def add_edge_constraint(self, u: str, v: str, constraint: Constraint) -> BoundTemplate:
-        """Set the constraint on existing edge u -- v, replacing any previous one; None clears it."""
-        key = self._shape._edge_key(u, v)
-        self._check_constraint(constraint)
-        if constraint is None:
-            self._edge_c.pop(key, None)
-        else:
-            self._edge_c[key] = constraint
-        return self
-
-    def add_node_constraint(self, name: str, constraint: Constraint) -> BoundTemplate:
-        """Set the constraint on existing node `name`, replacing any previous one; None clears it."""
-        self._shape._check_node(name)
-        self._check_constraint(constraint)
-        if constraint is None:
-            self._node_c.pop(name, None)
-        else:
-            self._node_c[name] = constraint
-        return self
-
-    def edge_constraint(self, u: str, v: str) -> Constraint:
-        return self._edge_c.get(self._shape._edge_key(u, v))
-
-    def node_constraint(self, name: str) -> Constraint:
-        self._shape._check_node(name)
-        return self._node_c.get(name)
-
-    @property
-    def graph(self) -> Any:
-        return self._mg
-
-    @property
-    def template(self) -> Template:
-        """A new, unbound Template with this template's shape and no constraints."""
-        return copy.deepcopy(self._shape)
-
-    @property
-    def nodes(self) -> tuple[str, ...]:
-        return self._shape.nodes
-
-    @property
-    def edges(self) -> tuple[tuple[str, str], ...]:
-        return self._shape.edges
-
-    @property
-    def num_nodes(self) -> int:
-        return self._shape.num_nodes
-
-    @property
-    def num_edges(self) -> int:
-        return self._shape.num_edges
-
-    def validate(self) -> None:
-        """Check the shape, and that every series the constraints use still exists on the graph."""
-        self._shape.validate()
-        for c in (*self._node_c.values(), *self._edge_c.values()):
-            self._check_series(c)
-
-    def local_constraint_check(self, output: str, where: Any = None) -> Any:
-        """Run PruneJuice LCC with this template on its graph; see MetallGraph.local_constraint_check."""
-        self.validate()
-        kwargs = {} if where is None else {"where": where}
-        return self._mg.local_constraint_check(output, self._to_dict(), **kwargs)
-
-    def _to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "edges": [[u, v] if key not in self._edge_c else [u, v, self._edge_c[key]] for key, (u, v) in self._shape._edges.items()]
-        }
-        if self._node_c:
-            out["nodes"] = {name: self._node_c[name] for name in self._shape._nodes if name in self._node_c}
-        return out
-
-    def _clippy_json(self) -> Any:
-        raise TemplateError(
-            "a BoundTemplate runs only on its own graph; use bt.local_constraint_check(...) "
-            "instead of passing it to a MetallGraph method"
-        )
-
-    def _check_constraint(self, c: Constraint) -> None:
-        if c is None:
-            return
-        if not isinstance(c, jl.Operand):
-            raise TemplateError(f"a constraint must be a jsonlogic expression or None, got {type(c).__name__}")
-        for var in _variables(c):
-            if not isinstance(var, Keypath) or getattr(self._mg, _root(var)._name, None) is not _root(var):
-                raise TemplateError(f"constraint uses {_rule(var)}, which is not a keypath of the bound graph")
-        self._check_series(c)
-
-    def _check_series(self, c: jl.Operand) -> None:
-        # Walk the graph's current keypaths by name; the keypath objects in `c`
-        # may be stale, since clippy rebuilds them when series change.
-        for var in _variables(c):
-            top, *rest = var._fullname.split(".")
-            kp = getattr(self._mg, top, None)
-            for part in rest:
-                if kp is None:
-                    break
-                kp = next((sp for sp in kp._subpaths if sp._name == part), None)
-            if kp is None:
-                raise TemplateError(f"series {var._fullname!r} does not exist on the bound graph")
-
-    def __eq__(self, other: object) -> bool:
-        # Constraints are compared by their rules: jsonlogic overloads == to
-        # build an expression.
-        if not isinstance(other, BoundTemplate):
-            return NotImplemented
-        return (
-            self._mg is other._mg
-            and self._shape == other._shape
-            and {k: _rule(c) for k, c in self._node_c.items()} == {k: _rule(c) for k, c in other._node_c.items()}
-            and {k: _rule(c) for k, c in self._edge_c.items()} == {k: _rule(c) for k, c in other._edge_c.items()}
-        )
-
-    __hash__ = None  # type: ignore[assignment]  # mutable
-
-    def __repr__(self) -> str:
-        return f"<BoundTemplate: {self.num_nodes} nodes, {self.num_edges} edges>"
-
-    def __str__(self) -> str:
-        rows = [(f"{u} -- {v}", self._edge_c.get(key)) for key, (u, v) in self._shape._edges.items()]
-        rows += [(name, self._node_c[name]) for name in self._shape._nodes if name in self._node_c]
+        rows = [(f"{name}: {u} -- {v}", c) for name, (u, v, c) in self._edges.items()]
+        rows += [(n, c) for n, c in self._nodes.items() if c is not None]
         width = max((len(label) for label, c in rows if c is not None), default=0)
-        lines = [f"BoundTemplate: {self.num_nodes} nodes, {self.num_edges} edges"]
+        lines = [f"Template: {self.num_nodes} nodes, {self.num_edges} edges"]
         for label, c in rows:
             lines.append(f"  {label}" if c is None else f"  {label:<{width}}  {json.dumps(_rule(c))}")
         return "\n".join(lines)
 
+    #
+    # Helpers
+    #
 
-__all__ = ["BoundTemplate", "Template"]
+    def _check_node(self, node: str) -> None:
+        _check_str("node", node)
+        if node not in self._nodes:
+            raise TemplateError(f"no node {node!r}; nodes are created by add_edge")
+
+    def _check_edge(self, name: str) -> None:
+        _check_str("edge", name)
+        if name not in self._edges:
+            raise TemplateError(f"no edge {name!r}")
+
+
+__all__ = ["Template"]

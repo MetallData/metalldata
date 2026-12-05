@@ -89,7 +89,7 @@ class metall_graph {
 
   /// Forward declared, see impl/metall_graph_pattern.hpp
   struct pattern_template;
-  struct lcc_stats;
+  struct prunejuice_stats;
 
   metall_graph(ygm::comm& comm, std::string_view path, bool overwrite = false);
 
@@ -223,14 +223,16 @@ class metall_graph {
   result<> connected_components(const series_name&  out_node_series,
                                 const where_clause& where);
 
-  /// PruneJuice Local Constraint Checking (Reza et al., SC18). Iteratively
-  /// prunes the graph (treated as undirected) to a superset of all edges that
-  /// participate in an exact match of `tmpl`. Creates bool edge series
-  /// `out_edge_series`: true for surviving edges, false for other edges
-  /// matching `where`. Surviving nodes are the endpoints of surviving edges.
-  result<lcc_stats> local_constraint_check(const series_name& out_edge_series,
-                                           const pattern_template& tmpl,
-                                           const where_clause&     where);
+  /// PruneJuice pattern matching (Reza et al., SC18). Prunes the graph
+  /// (treated as undirected) to a superset of the nodes and edges that
+  /// participate in an exact match of `tmpl`. Currently runs Local Constraint
+  /// Checking (LCC); non-local stages will be added.
+  /// Creates bool series `out_edge_series` and `out_node_series`: true for
+  /// survivors, false for other edges / nodes matching `where`.
+  result<prunejuice_stats> prunejuice(const pattern_template& tmpl,
+                                      const series_name&      out_edge_series,
+                                      const series_name&      out_node_series,
+                                      const where_clause&     where);
 
   /// Creates series `name` and sets it to the constant `val` for every row
   /// matching `where`.

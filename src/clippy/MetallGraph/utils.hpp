@@ -20,10 +20,11 @@ bjsn::array rows_to_json(
   std::vector<metall_graph::series_name>                         series_names);
 
 /// Parses a pattern template of the form
-///   {"edges": [["a", "b"], ["b", "c", <pred|null>], ...],
+///   {"edges": {"e1": ["a", "b"], "e2": ["b", "c", <pred|null>], ...},
 ///    "nodes": {"a": <pred|null>, ...}}           // optional
-/// Template vertices are the edge endpoints; "nodes" only attaches predicates
-/// to some of them. <pred> is a serialized jsonlogic expression
+/// Edges are named; parallel edges (same endpoints, different names) are
+/// allowed. Template vertices are the edge endpoints; "nodes" only attaches
+/// predicates to some of them. <pred> is a serialized jsonlogic expression
 /// ({"rule": ...}). null, a missing predicate, or {} matches everything.
 result<metall_graph::pattern_template> parse_pattern_template(
   const boost::json::object &obj);

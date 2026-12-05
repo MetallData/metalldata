@@ -8,7 +8,9 @@
 
 namespace metalldata {
 
-/// Undirected template (search pattern) graph for PruneJuice pattern matching.
+/// Undirected template (search pattern) multigraph for PruneJuice pattern
+/// matching. Edges are named; parallel edges between the same two vertices are
+/// allowed, and each must match a distinct background edge.
 /// Each template vertex and edge carries a where_clause predicate; an empty
 /// clause matches everything. Predicates use the usual where-clause semantics,
 /// so a vertex predicate over edge series matches nodes incident to a matching
@@ -16,6 +18,7 @@ namespace metalldata {
 /// both match.
 struct metall_graph::pattern_template {
   struct edge {
+    std::string  name;
     size_t       u;
     size_t       v;
     where_clause pred;
@@ -30,16 +33,17 @@ struct metall_graph::pattern_template {
 
   size_t num_vertices() const { return vertex_names.size(); }
 
-  /// Checks: 1..64 vertices, 1..64 edges, valid endpoints, no self loops or
-  /// duplicate edges, connected, and every predicate is empty or a pure node
-  /// or edge clause.
+  /// Checks: 1..64 vertices, 1..64 edges (parallel edges counted
+  /// individually), unique non-empty edge names, valid endpoints, no self
+  /// loops, connected, and every predicate is empty or a pure node or edge
+  /// clause.
   result<> validate() const;
 };
 
-struct metall_graph::lcc_stats {
-  size_t rounds = 0;     ///< number of LCC rounds until fixpoint
-  size_t num_nodes = 0;  ///< surviving nodes (global)
-  size_t num_edges = 0;  ///< surviving edges (global, counting parallel edges)
+struct metall_graph::prunejuice_stats {
+  size_t num_nodes = 0;   ///< surviving nodes (global)
+  size_t num_edges = 0;   ///< surviving edges (global, counting parallel edges)
+  size_t lcc_rounds = 0;  ///< LCC rounds until fixpoint
 };
 
 }  // namespace metalldata
