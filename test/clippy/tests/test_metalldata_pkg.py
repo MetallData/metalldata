@@ -44,10 +44,11 @@ def test_import_without_backend_path_env():
 
 
 def test_exports():
-    assert set(metalldata.__all__) == {"MetallGraph", "MetallUtils", "errors", "logger"}
+    assert set(metalldata.__all__) == {"MetallGraph", "MetallUtils", "Template", "errors", "logger"}
     assert MetallUtils.__name__ == "MetallUtils"
     assert issubclass(errors.ClippyValidationError, errors.ClippyError)
     assert issubclass(errors.NonZeroReturnCodeError, Exception)
+    assert issubclass(errors.TemplateError, ValueError)
 
 
 def test_attach_rejects_backend_method():
